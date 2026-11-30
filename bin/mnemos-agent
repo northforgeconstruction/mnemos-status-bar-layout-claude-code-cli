@@ -2,7 +2,7 @@
 # mnemos-agent — set/get the currently-active agent for a project.
 #
 # Writes to ~/.mnemos/cache/<project>/active-agent.json. Designed to be
-# called from PreToolUse / PostToolUse hooks (when those land in Claude Code)
+# called from the MNEMOS PreToolUse / PostToolUse hook (hooks/tool-use.sh)
 # but works as a manual CLI too.
 #
 # Usage:
@@ -25,6 +25,9 @@ set -uo pipefail
 
 MNEMOS_HOME="${MNEMOS_HOME:-${HOME}/.mnemos}"
 HISTORY_CAP=20
+# Seconds without activity before `get` shows idle. Activity is the mtime of
+# active-agent.json, which the MNEMOS tool-use hook refreshes on every call.
+IDLE_AFTER="${MNEMOS_AGENT_IDLE_AFTER:-300}"
 
 # ── Project derivation ──────────────────────────────────────────────────
 PROJECT_ID="$(basename "${PWD}" | tr '[:upper:]' '[:lower:]')"
@@ -34,6 +37,11 @@ mkdir -p "$CACHE_DIR"
 
 # ── Helpers ─────────────────────────────────────────────────────────────
 now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+
+# File mtime as epoch seconds; BSD stat first, then GNU stat, then 0.
+file_mtime() {
+  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+}
 
 humanize_age() {
   local started="$1"
@@ -106,6 +114,11 @@ cmd_get() {
   fi
   local agent
   agent=$(jq -r '.agent // "idle"' "$AGENT_FILE")
+  if [ "$agent" != "idle" ] && [ "$IDLE_AFTER" -gt 0 ] 2>/dev/null; then
+    local idle_for
+    idle_for=$(( $(date "+%s") - $(file_mtime "$AGENT_FILE") ))
+    [ "$idle_for" -ge "$IDLE_AFTER" ] && agent="idle"
+  fi
   echo "$(agent_emoji "$agent") $(agent_label "$agent")"
 }
 
@@ -203,7 +216,7 @@ cmd_set() {
             started_at: $cur_started,
             ended_at: $now,
             context: .context
-          }]) | .[-($cap)..]
+          }]) | .[-($cap):]
         }' "$AGENT_FILE" > "${AGENT_FILE}.tmp" && mv "${AGENT_FILE}.tmp" "$AGENT_FILE"
   else
     jq -n --arg agent "$new_agent" \
